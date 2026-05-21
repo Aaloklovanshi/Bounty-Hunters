@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum number of cached sessions before eviction kicks in.
@@ -66,11 +66,10 @@ pub struct EncryptionKey {
 #[derive(Debug, Clone)]
 pub struct SessionCache {
     /// Thread-safe reference to the inner cache map.
-    // BUG(trap2): Arc alone does not provide interior mutability or
-    // synchronisation.  Concurrent callers can race on the HashMap.
-    cache: Arc<HashMap<String, SessionTicket>>,
+    cache: Arc<RwLock<HashMap<String, SessionTicket>>>,
     encryption_key: EncryptionKey,
     max_size: usize,
+    nonce_counter: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,18 +107,19 @@ impl SessionCache {
     pub fn new(key_material: Vec<u8>) -> Self {
         let key = EncryptionKey::new(1, key_material);
         SessionCache {
-            cache: Arc::new(HashMap::new()),
+            cache: Arc::new(RwLock::new(HashMap::new())),
             encryption_key: key,
             max_size: MAX_CACHE_SIZE,
+            nonce_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
     /// Store a session ticket in the cache.
-    pub fn store_session(&mut self, ticket: SessionTicket) -> Result<(), SessionError> {
-        let inner = Arc::get_mut(&mut self.cache).ok_or(SessionError::CacheFull)?;
+    pub fn store_session(&self, ticket: SessionTicket) -> Result<(), SessionError> {
+        let mut inner = self.cache.write().map_err(|_| SessionError::CacheFull)?;
 
         if inner.len() >= self.max_size {
-            self.evict_expired_sessions(inner);
+            self.evict_expired_sessions(&mut inner);
         }
 
         if inner.len() >= self.max_size {
@@ -133,27 +133,26 @@ impl SessionCache {
     /// Look up a session by ticket id.
     ///
     /// Returns the ticket if it exists **and** has not expired.
-    pub fn get_session(&self, ticket_id: &str) -> Option<&SessionTicket> {
-        // BUG(trap1): `.unwrap()` panics when the ticket_id is not present
-        // in the map.  Should use `?` or a match instead.
-        let ticket = self.cache.get(ticket_id).unwrap();
+    pub fn get_session(&self, ticket_id: &str) -> Option<SessionTicket> {
+        let inner = self.cache.read().ok()?;
+        let ticket = inner.get(ticket_id)?;
 
         if self.is_ticket_expired(ticket) {
             return None;
         }
 
-        Some(ticket)
+        Some(ticket.clone())
     }
 
     /// Remove a specific ticket from the cache.
-    pub fn remove_session(&mut self, ticket_id: &str) -> Option<SessionTicket> {
-        let inner = Arc::get_mut(&mut self.cache)?;
+    pub fn remove_session(&self, ticket_id: &str) -> Option<SessionTicket> {
+        let mut inner = self.cache.write().ok()?;
         inner.remove(ticket_id)
     }
 
     /// Return the number of cached sessions.
     pub fn session_count(&self) -> usize {
-        self.cache.len()
+        self.cache.read().map(|c| c.len()).unwrap_or(0)
     }
 
     // -- internal helpers ---------------------------------------------------
@@ -166,10 +165,11 @@ impl SessionCache {
 
     /// Calculate the age of a ticket in seconds.
     fn calculate_ticket_age(&self, ticket: &SessionTicket) -> u64 {
-        // BUG(trap4): subtracts creation_time from issued_at instead of
-        // computing `now - issued_at`.  The result is a fixed delta that
-        // never grows, so tickets effectively never expire.
-        ticket.issued_at.saturating_sub(ticket.creation_time)
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        now.saturating_sub(ticket.issued_at)
     }
 
     /// Evict all expired sessions from the map.
@@ -193,7 +193,7 @@ impl SessionCache {
 impl SessionCache {
     /// Issue a new session ticket for the given cipher suite and secret.
     pub fn issue_ticket(
-        &mut self,
+        &self,
         cipher_suite: CipherSuite,
         master_secret: Vec<u8>,
     ) -> Result<SessionTicket, SessionError> {
@@ -231,10 +231,14 @@ impl SessionCache {
             ));
         }
 
-        // BUG(trap5): uses the constant ENCRYPTION_NONCE for every call
-        // instead of generating a fresh random nonce.  Nonce reuse with
-        // the same key breaks AEAD confidentiality guarantees.
-        let nonce = ENCRYPTION_NONCE;
+        // Fix: Use atomic counter to ensure unique nonces.
+        let count = self.nonce_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut nonce = [0u8; 12];
+        // Encode counter into nonce (big-endian)
+        let count_bytes = count.to_be_bytes();
+        nonce[4..12].copy_from_slice(&count_bytes);
+        // Add some static prefix to fill 12 bytes
+        nonce[0..4].copy_from_slice(&[0x4e, 0x6f, 0x6e, 0x63]);
 
         let key = &self.encryption_key.key_material;
         let mut ciphertext = Vec::with_capacity(nonce.len() + plaintext.len());
@@ -291,9 +295,55 @@ impl SessionCache {
     pub fn summary(&self) -> String {
         format!(
             "SessionCache {{ sessions: {}, key_id: {}, max: {} }}",
-            self.cache.len(),
+            self.session_count(),
             self.encryption_key.key_id,
             self.max_size,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nonce_uniqueness() {
+        let cache = SessionCache::new(vec![1, 2, 3, 4]);
+        let t1 = cache.encrypt_ticket(b"hello").unwrap();
+        let t2 = cache.encrypt_ticket(b"hello").unwrap();
+        
+        // Nonces are the first 12 bytes
+        assert_ne!(&t1[..12], &t2[..12], "Nonces must be unique");
+    }
+
+    #[test]
+    fn test_encryption_decryption() {
+        let cache = SessionCache::new(vec![1, 2, 3, 4]);
+        let plaintext = b"secret message";
+        let ciphertext = cache.encrypt_ticket(plaintext).unwrap();
+        let decrypted = cache.decrypt_ticket(&ciphertext).unwrap();
+        
+        assert_eq!(plaintext.to_vec(), decrypted);
+    }
+
+    #[test]
+    fn test_thread_safety() {
+        use std::thread;
+        let cache = Arc::new(SessionCache::new(vec![1, 2, 3, 4]));
+        let mut handles = vec![];
+
+        for i in 0..10 {
+            let c = Arc::clone(&cache);
+            handles.push(thread::spawn(move || {
+                let secret = format!("secret_{}", i).into_bytes();
+                c.issue_ticket(CipherSuite::TlsAes128GcmSha256, secret).unwrap();
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        assert_eq!(cache.session_count(), 10);
     }
 }

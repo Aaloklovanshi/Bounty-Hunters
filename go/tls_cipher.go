@@ -43,8 +43,8 @@ type SuiteRegistry struct {
 	knownSuites []*CipherSuite
 	minStrength CipherStrength
 	preferredID uint16
-	suiteCache  map[uint16]*CipherSuite // BUG(5): unprotected shared cache
-	mu          sync.Mutex              // guards knownSuites only
+	suiteCache  map[uint16]*CipherSuite
+	mu          sync.RWMutex // guards knownSuites and suiteCache
 }
 
 // NewSuiteRegistry creates a registry pre-loaded with common cipher suites.
@@ -139,6 +139,17 @@ func (r *SuiteRegistry) loadDefaults() {
 // scan of knownSuites. Results are cached for faster repeated lookups.
 // BUG(5): suiteCache is read/written without holding r.mu.
 func (r *SuiteRegistry) lookupSuite(id uint16) *CipherSuite {
+	r.mu.RLock()
+	if cached, ok := r.suiteCache[id]; ok {
+		r.mu.RUnlock()
+		return cached
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Re-check cache after acquiring write lock
 	if cached, ok := r.suiteCache[id]; ok {
 		return cached
 	}
@@ -178,23 +189,22 @@ func (r *SuiteRegistry) NegotiateSuite(clientSuites []uint16) (string, error) {
 		}
 	}
 
-	// BUG(1): nil dereference when no suite matched
+	if selectedSuite == nil {
+		return "", errors.New("tlscipher: no mutual cipher suite")
+	}
 	return selectedSuite.Name, nil
 }
 
 // FilterWeakSuites removes cipher suites that do not meet the minimum
 // security threshold. Currently only checks key size against a fixed
 // floor of 128 bits.
-//
-// BUG(3): Only filters by key size. Suites using RC4 or 3DES are
-// considered weak regardless of key size, but this function does not
-// check the cipher algorithm name.
 func (r *SuiteRegistry) FilterWeakSuites(suites []*CipherSuite) []*CipherSuite {
 	const minKeyBits = 128
 
 	result := make([]*CipherSuite, 0, len(suites))
 	for _, s := range suites {
-		if s.KeySize >= minKeyBits {
+		// BUG(3) FIX: Check for RC4 or 3DES in name or use Strength property
+		if s.KeySize >= minKeyBits && s.Strength != StrengthWeak {
 			result = append(result, s)
 		}
 	}
@@ -204,9 +214,6 @@ func (r *SuiteRegistry) FilterWeakSuites(suites []*CipherSuite) []*CipherSuite {
 // SortByPreference returns a copy of the slice ordered by server
 // preference. AEAD suites should be preferred over non-AEAD, and
 // higher strength suites should come first within each group.
-//
-// BUG(4): The AEAD comparison is inverted — non-AEAD suites end up
-// ranked above AEAD suites.
 func (r *SuiteRegistry) SortByPreference(suites []*CipherSuite) []*CipherSuite {
 	sorted := make([]*CipherSuite, len(suites))
 	copy(sorted, suites)
@@ -214,9 +221,9 @@ func (r *SuiteRegistry) SortByPreference(suites []*CipherSuite) []*CipherSuite {
 	sort.SliceStable(sorted, func(i, j int) bool {
 		si, sj := sorted[i], sorted[j]
 
-		// BUG(4): operator is flipped; should be si.IsAEAD && !sj.IsAEAD
+		// BUG(4) FIX: AEAD should come first
 		if si.IsAEAD != sj.IsAEAD {
-			return !si.IsAEAD && sj.IsAEAD
+			return si.IsAEAD && !sj.IsAEAD
 		}
 
 		// Higher strength first
